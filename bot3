@@ -1,0 +1,357 @@
+//+------------------------------------------------------------------+
+//|                ADX Two-Step Momentum Bot (MQL5) - FIXED          |
+//+------------------------------------------------------------------+
+#property strict
+#include <Trade\Trade.mqh>
+
+CTrade trade;
+
+//--- Inputs
+input double RiskPercent       = 0.5;   // % of account to risk per trade
+input double StopLossPips      = 5;     // Stop loss in pips
+input double TakeProfitPips    = 50;    // Take profit in pips
+input int    ADXPeriod         = 14;    // ADX calculation period
+input double MaxSpreadPips     = 3.0;   // max allowed spread in pips to allow trade
+input int    ADXLowThreshold   = 15;    // ADX low touch threshold
+input int    ADXHighThreshold  = 40;    // ADX rise threshold
+
+//--- Global variables
+int    adxHandle = INVALID_HANDLE;      // Indicator handle
+bool   adx15Reached = false;            // Has ADX dropped to/touched 15
+bool   tradeMadeThisRise = false;       // One trade per ADX rise
+datetime lastTradeTime = 0;             // Prevent duplicate rapid trades
+
+//+------------------------------------------------------------------+
+//| Helper: Get pip size correctly for any broker                    |
+//+------------------------------------------------------------------+
+double PipSize()
+{
+   return (_Digits == 5 || _Digits == 3) ? 10.0 * _Point : _Point;
+}
+
+//+------------------------------------------------------------------+
+//| Expert initialization function                                   |
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   Print("🟡 Initializing ADX Two-Step Momentum Bot on ", _Symbol);
+   adxHandle = iADX(_Symbol, PERIOD_CURRENT, ADXPeriod);
+   if(adxHandle == INVALID_HANDLE)
+   {
+      Print("❌ Failed to create ADX handle. Error: ", GetLastError());
+      return(INIT_FAILED);
+   }
+   Print("✅ ADX handle created successfully (Period=", ADXPeriod, ")");
+   return(INIT_SUCCEEDED);
+}
+
+//+------------------------------------------------------------------+
+//| Check if there's an open trade for this symbol (robust)          |
+//+------------------------------------------------------------------+
+bool HasOpenTrade()
+{
+   // Use PositionSelect(_Symbol) — returns true if a position for symbol exists
+   return PositionSelect(_Symbol);
+}
+
+//+------------------------------------------------------------------+
+//| Calculate lot size based on desired $ risk and stop loss         |
+//| - Conservative: rounds DOWN to nearest volume step               |
+//| - Accounts for spread for SELLs by inflating SL distance for calc|
+//| - Ensures returned lot will cause actual $ risk <= riskMoney     |
+//+------------------------------------------------------------------+
+double CalculateLot(double openPrice, double stopPriceForCalc, ENUM_ORDER_TYPE type, double riskMoney)
+{
+   // get trading volume constraints
+   double vol_min  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double vol_max  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   double vol_step = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   if(vol_min <= 0 || vol_step <= 0)
+   {
+      Print("❌ Volume parameters invalid for symbol.");
+      return(0.0);
+   }
+
+   // Defensive safety
+   if(riskMoney <= 0)
+   {
+      Print("❌ riskMoney <= 0 in CalculateLot.");
+      return(0.0);
+   }
+
+   // We'll iterate from max feasible lot down to min to ensure we don't over-risk.
+   // But to remain efficient, start from vol_min and grow until we exceed risk, then round down.
+   double price = (type == ORDER_TYPE_BUY) ? SymbolInfoDouble(_Symbol, SYMBOL_ASK) : SymbolInfoDouble(_Symbol, SYMBOL_BID);
+
+   // Use OrderCalcProfit to compute profit/loss between openPrice and provided stopPriceForCalc
+   double lot = vol_min;
+   double profit = 0.0;
+
+   // iterate upwards until we reach or exceed the desired risk (then we'll round down)
+   int safety = 0;
+   while(true)
+   {
+      bool ok = OrderCalcProfit(type, _Symbol, lot, price, stopPriceForCalc, profit);
+      if(!ok)
+      {
+         Print("❌ OrderCalcProfit failed at lot=", DoubleToString(lot,2), " Err=", GetLastError());
+         return(0.0);
+      }
+
+      // profit may be negative (loss) for stop, take absolute
+      double absLoss = MathAbs(profit);
+
+      if(absLoss >= riskMoney)
+         break;
+
+      lot += vol_step;
+      safety++;
+      if(lot > vol_max - 1e-9 || safety > 100000)
+      {
+         // Either reached max lot or safety iteration exceeded
+         if(lot > vol_max - 1e-9)
+            Print("⚠️ Can't reach desired risk with max lot. Max lot: ", DoubleToString(vol_max,2));
+         else
+            Print("⚠️ Safety iteration break while calculating lot.");
+         lot = MathMin(lot, vol_max);
+         break;
+      }
+   }
+
+   // Now round down to nearest step to be conservative
+   double rounded = MathFloor(lot / vol_step) * vol_step;
+   rounded = MathMax(vol_min, MathMin(rounded, vol_max));
+
+   // After rounding down, double-check actual risk doesn't exceed target (rare, but check)
+   double finalProfit = 0.0;
+   if(!OrderCalcProfit(type, _Symbol, rounded, price, stopPriceForCalc, finalProfit))
+   {
+      Print("❌ OrderCalcProfit final check failed. Err=", GetLastError());
+      return(0.0);
+   }
+   double finalAbsLoss = MathAbs(finalProfit);
+
+   // If finalAbsLoss > riskMoney due to rounding (shouldn't happen often), reduce lot further
+   while(finalAbsLoss > riskMoney + 1e-9 && rounded - vol_step >= vol_min)
+   {
+      rounded -= vol_step;
+      if(!OrderCalcProfit(type, _Symbol, rounded, price, stopPriceForCalc, finalProfit))
+      {
+         Print("❌ OrderCalcProfit retry failed. Err=", GetLastError());
+         return(0.0);
+      }
+      finalAbsLoss = MathAbs(finalProfit);
+   }
+
+   // final safety: ensure >= min lot
+   if(rounded < vol_min) rounded = vol_min;
+
+   return(rounded);
+}
+
+//+------------------------------------------------------------------+
+//| Expert tick function                                             |
+//+------------------------------------------------------------------+
+void OnTick()
+{
+   // prevent extremely fast duplicate attempts (race protection)
+   if(TimeCurrent() == lastTradeTime)
+      return;
+
+   // --- Check open trade status
+   if(HasOpenTrade())
+   {
+      // there's an open position — do not open another
+      // (you may later add single-position management logic here)
+      // Keep EA quiet to avoid log spam
+      return;
+   }
+
+   //--- Get ADX values from last closed bar (shift = 1)
+   double adxArray[1], diPlusArray[1], diMinusArray[1];
+   if(CopyBuffer(adxHandle, 0, 1, 1, adxArray) <= 0) { Print("❌ CopyBuffer ADX failed. Err=", GetLastError()); return; }
+   if(CopyBuffer(adxHandle, 1, 1, 1, diPlusArray) <= 0) { Print("❌ CopyBuffer +DI failed. Err=", GetLastError()); return; }
+   if(CopyBuffer(adxHandle, 2, 1, 1, diMinusArray) <= 0) { Print("❌ CopyBuffer -DI failed. Err=", GetLastError()); return; }
+
+   double adx     = adxArray[0];
+   double diPlus  = diPlusArray[0];
+   double diMinus = diMinusArray[0];
+
+   double pipSize = PipSize();
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   if(ask == 0 || bid == 0) { Print("❌ Ask/Bid invalid."); return; }
+
+   Print("📈 ADX: ", DoubleToString(adx,2),
+         " | +DI: ", DoubleToString(diPlus,2),
+         " | -DI: ", DoubleToString(diMinus,2),
+         " | adx15Reached: ", adx15Reached,
+         " | tradeMadeThisRise: ", tradeMadeThisRise);
+
+   //--- Spread check (in pips)
+   double spreadPips = (ask - bid) / pipSize;
+   if(spreadPips > MaxSpreadPips)
+   {
+      PrintFormat("❌ Spread too high: %G pips (max allowed %G). Skipping.", spreadPips, MaxSpreadPips);
+      return;
+   }
+
+   //--- Step 1: Check if ADX touched low threshold (touch of 15)
+   if(adx <= ADXLowThreshold)
+   {
+      if(!adx15Reached) Print("🟡 ADX has touched low threshold — starting a new trade cycle.");
+      adx15Reached = true;
+      tradeMadeThisRise = false;
+      return;
+   }
+
+   //--- Step 2: ADX rises to high threshold after touching low
+   if(adx15Reached && adx >= ADXHighThreshold && !tradeMadeThisRise)
+   {
+      Print("🚀 ADX has risen from low → high. Preparing to trade...");
+
+      // Determine direction: DI+ > DI- => Buy, DI- > DI+ => Sell
+      ENUM_ORDER_TYPE orderType;
+      double openPriceActual, stopPriceToPlace, tpPrice;
+      double stopPriceForCalc; // used for conservative lot calculation (may include spread)
+      if(diPlus > diMinus)
+      {
+         orderType = ORDER_TYPE_BUY;
+         openPriceActual = ask; // market buy will execute at ask
+         // stop placed below entry for buy
+         stopPriceToPlace = openPriceActual - StopLossPips * pipSize;
+         tpPrice   = openPriceActual + TakeProfitPips * pipSize;
+         // For buy, we don't inflate SL for spread (spread is paid on entry already)
+         stopPriceForCalc = stopPriceToPlace;
+         Print("🟢 Condition met for BUY.");
+      }
+      else if(diMinus > diPlus)
+      {
+         orderType = ORDER_TYPE_SELL;
+         openPriceActual = bid; // market sell will execute at bid
+         // stop placed above entry for sell
+         stopPriceToPlace = openPriceActual + StopLossPips * pipSize;
+         tpPrice   = openPriceActual - TakeProfitPips * pipSize;
+         // For SELL, account for spread conservatively: inflate SL distance by current spread (in pips)
+         double inflatedSLpips = StopLossPips + spreadPips;
+         stopPriceForCalc = openPriceActual + inflatedSLpips * pipSize;
+         Print("🔴 Condition met for SELL (spread-adjusted SL used for lot calculation).");
+      }
+      else
+      {
+         Print("⚪ DI+ equals DI- on closed bar. No trade placed.");
+         return;
+      }
+
+      //--- Validate broker's stop level (in points)
+      long stop_level_points = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL);
+      if(stop_level_points < 0) stop_level_points = 0;
+      double stop_level_price = stop_level_points * _Point;
+      double sl_distance = MathAbs(openPriceActual - stopPriceToPlace);
+      if(sl_distance < stop_level_price - 0.0000001)
+      {
+         PrintFormat("❌ Stop loss too close: %G (broker min: %G). Aborting trade.", sl_distance, stop_level_price);
+         return;
+      }
+
+      //--- Calculate lot size that matches riskMoney using OrderCalcProfit (conservative)
+      double balance = AccountInfoDouble(ACCOUNT_BALANCE);
+      double riskMoney = balance * RiskPercent / 100.0;
+
+      double lot = CalculateLot(openPriceActual, stopPriceForCalc, orderType, riskMoney);
+      if(lot <= 0.0)
+      {
+         Print("❌ Failed to calculate acceptable lot size. Aborting.");
+         return;
+      }
+
+      //--- After getting the lot, compute the *actual* $ risk using the true stop that we'll place (not inflated)
+      double actualProfit = 0.0;
+      // Use OrderCalcProfit with the actual stop we will place, to compute the real-loss if SL hits
+      if(!OrderCalcProfit(orderType, _Symbol, lot, (orderType==ORDER_TYPE_BUY)?SymbolInfoDouble(_Symbol,SYMBOL_ASK):SymbolInfoDouble(_Symbol,SYMBOL_BID), stopPriceToPlace, actualProfit))
+      {
+         Print("❌ OrderCalcProfit final check failed. Err=", GetLastError());
+         return;
+      }
+      double actualAbsLoss = MathAbs(actualProfit);
+      double actualRiskPercent = (actualAbsLoss / balance) * 100.0;
+
+      //--- RISK CHECK PRINT (Step 4)
+      PrintFormat("[RISK CHECK] Type:%s | Lot: %.2f | SL pips: %.2f | Spread pips: %.2f | $Risk: %.2f | Risk%%: %.3f%% | Target%%: %.3f%%",
+                  (orderType==ORDER_TYPE_BUY) ? "BUY" : "SELL",
+                  lot, StopLossPips, spreadPips, actualAbsLoss, actualRiskPercent, RiskPercent);
+
+      // If by any chance actual risk exceeds target (due to rounding/min-lot), reduce lot stepwise until <= target or min lot reached
+      double vol_step = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+      double vol_min  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+      int safety_reduce = 0;
+      while(actualRiskPercent > RiskPercent + 1e-9 && lot - vol_step >= vol_min && safety_reduce < 1000)
+      {
+         lot -= vol_step;
+         if(!OrderCalcProfit(orderType, _Symbol, lot, (orderType==ORDER_TYPE_BUY)?SymbolInfoDouble(_Symbol,SYMBOL_ASK):SymbolInfoDouble(_Symbol,SYMBOL_BID), stopPriceToPlace, actualProfit))
+         {
+            Print("❌ OrderCalcProfit during reduction failed. Err=", GetLastError());
+            return;
+         }
+         actualAbsLoss = MathAbs(actualProfit);
+         actualRiskPercent = (actualAbsLoss / balance) * 100.0;
+         safety_reduce++;
+      }
+
+      // Final risk print after reduction
+      PrintFormat("[RISK FINAL] Lot: %.2f | $Risk: %.2f | Risk%%: %.3f%%", lot, actualAbsLoss, actualRiskPercent);
+
+      // If still exceeds target (e.g., min lot causes larger risk), abort to respect risk discipline
+      if(actualRiskPercent > RiskPercent + 1e-9)
+      {
+         PrintFormat("❌ Can't achieve desired risk without violating min lot. Actual Risk%%: %.3f%% > Target%%: %.3f%%. Aborting trade.", actualRiskPercent, RiskPercent);
+         return;
+      }
+
+      //--- Place trade with market price=0.0 (let broker fill at market) and with chosen SL/TP
+      bool placed = false;
+      if(orderType == ORDER_TYPE_BUY)
+      {
+         placed = trade.Buy(lot, _Symbol, 0.0, stopPriceToPlace, tpPrice, "ADX Buy");
+      }
+      else
+      {
+         placed = trade.Sell(lot, _Symbol, 0.0, stopPriceToPlace, tpPrice, "ADX Sell");
+      }
+
+      // check result
+      if(placed)
+      {
+         // success: record trade time and flags
+         lastTradeTime = TimeCurrent();
+         tradeMadeThisRise = true;
+         adx15Reached = false; // reset for next cycle
+         PrintFormat("✅ Trade placed successfully. Type: %s | Lot: %G | SL: %G | TP: %G",
+                     (orderType==ORDER_TYPE_BUY) ? "BUY" : "SELL", lot, stopPriceToPlace, tpPrice);
+         // also print trade result info if available
+         Print("   Result code: ", trade.ResultRetcode(), " Deal: ", trade.ResultDeal(), " Order: ", trade.ResultOrder());
+      }
+      else
+      {
+         // failure: allow retry on same rise
+         int err = GetLastError();
+         tradeMadeThisRise = false;
+         PrintFormat("❌ Trade placement FAILED. Error: %d. Will allow retry on this rise.", err);
+      }
+   }
+   else if(adx15Reached && adx < ADXHighThreshold)
+   {
+      // Waiting for ADX to rise enough
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Expert deinitialization function                                 |
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason)
+{
+   if(adxHandle != INVALID_HANDLE)
+      IndicatorRelease(adxHandle);
+   Print("🟣 EA deinitialized.");
+}
+//+------------------------------------------------------------------+
